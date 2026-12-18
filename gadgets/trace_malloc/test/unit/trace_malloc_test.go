@@ -15,13 +15,190 @@
 package tests
 
 import (
+	"os"
+	"os/exec"
+	"path/filepath"
 	"testing"
+	"time"
+
+	"github.com/cilium/ebpf"
 
 	gadgettesting "github.com/inspektor-gadget/inspektor-gadget/gadgets/testing"
+	"github.com/inspektor-gadget/inspektor-gadget/pkg/operators"
+	"github.com/inspektor-gadget/inspektor-gadget/pkg/operators/ebpf/types"
+	"github.com/inspektor-gadget/inspektor-gadget/pkg/testing/gadgetrunner"
+	utils "github.com/inspektor-gadget/inspektor-gadget/pkg/testing/utils"
 )
 
+const (
+	opMalloc  = 0
+	opFree    = 1
+	allocSize = 1234
+)
+
+type traceMallocEvent struct {
+	Proc         types.Process `json:"proc"`
+	OperationRaw int           `json:"operation_raw"`
+	Size         uint64        `json:"size"`
+	Addr         uint64        `json:"addr"`
+}
+
+type filterMode int
+
+const (
+	filterNone filterMode = iota
+	filterMatching
+	filterNoMatch
+)
+
+const cProgram = `#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+int main(void) {
+	sleep(1);
+
+	volatile char *p = malloc(1234);
+	if (!p)
+		return 1;
+	memset((void *)p, 1, 1234);
+	free((void *)p);
+
+	sleep(1);
+	return 0;
+}
+`
+
 func TestTraceMalloc(t *testing.T) {
-	// TODO: This is a dummy test to check that the gadget runs without errors.
-	// It should be extended to check that the gadget produces correct data.
-	gadgettesting.DummyGadgetTest(t, "trace_malloc")
+	gadgettesting.InitUnitTest(t)
+
+	testCases := []struct {
+		name       string
+		mode       filterMode
+		wantEvents bool
+	}{
+		{name: "captures_all_events_with_no_filter_configured", mode: filterNone, wantEvents: true},
+		{name: "captures_events_with_matching_filter", mode: filterMatching, wantEvents: true},
+		{name: "captures_no_events_with_non_matching_filter", mode: filterNoMatch, wantEvents: false},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			pid, events := runAndCapture(t, tc.mode)
+
+			if tc.wantEvents {
+				requireMallocAndFree(t, pid, events)
+			} else {
+				requireNoEventsFor(t, pid, events)
+			}
+		})
+	}
+}
+
+func buildAllocBinary(t *testing.T) string {
+	t.Helper()
+
+	dir := t.TempDir()
+	src := filepath.Join(dir, "alloc.c")
+	bin := filepath.Join(dir, "alloc")
+
+	if err := os.WriteFile(src, []byte(cProgram), 0o644); err != nil {
+		t.Fatalf("writing C source: %v", err)
+	}
+
+	out, err := exec.Command("gcc", "-O0", src, "-o", bin).CombinedOutput()
+	if err != nil {
+		t.Fatalf("compiling helper program: %v\n%s", err, out)
+	}
+
+	return bin
+}
+
+func runAndCapture(t *testing.T, mode filterMode) (int, []traceMallocEvent) {
+	t.Helper()
+
+	bin := buildAllocBinary(t)
+
+	runner := utils.NewRunnerWithTest(t, &utils.RunnerConfig{})
+
+	var mntnsMap *ebpf.Map
+	switch mode {
+	case filterMatching:
+		mntnsMap = utils.CreateMntNsFilterMap(t, runner.Info.MountNsID)
+	case filterNoMatch:
+		mntnsMap = utils.CreateMntNsFilterMap(t, 0)
+	}
+	if mntnsMap != nil {
+		defer mntnsMap.Close()
+	}
+
+	var pid int
+	var startErr error
+
+	onGadgetRun := func(gadgetCtx operators.GadgetContext) error {
+		utils.RunWithRunner(t, runner, func() error {
+			cmd := exec.Command(bin)
+			if err := cmd.Start(); err != nil {
+				startErr = err
+				return err
+			}
+			pid = cmd.Process.Pid
+
+			go func() { _ = cmd.Wait() }()
+			return nil
+		})
+		return startErr
+	}
+
+	opts := gadgetrunner.GadgetRunnerOpts[traceMallocEvent]{
+		Image:          "trace_malloc",
+		Timeout:        5 * time.Second,
+		MntnsFilterMap: mntnsMap,
+		OnGadgetRun:    onGadgetRun,
+	}
+
+	gr := gadgetrunner.NewGadgetRunner(t, opts)
+	gr.RunGadget()
+
+	if startErr != nil {
+		t.Fatalf("starting helper program: %v", startErr)
+	}
+
+	return pid, gr.CapturedEvents
+}
+
+func requireMallocAndFree(t *testing.T, pid int, events []traceMallocEvent) {
+	t.Helper()
+
+	var mallocEv *traceMallocEvent
+	for i := range events {
+		ev := &events[i]
+		if ev.Proc.Pid == uint32(pid) && ev.OperationRaw == opMalloc &&
+			ev.Size == allocSize && ev.Addr != 0 {
+			mallocEv = ev
+			break
+		}
+	}
+	if mallocEv == nil {
+		t.Fatalf("no malloc(%d) event for pid=%d, captured %d events in total",
+			allocSize, pid, len(events))
+	}
+
+	for _, ev := range events {
+		if ev.Proc.Pid == uint32(pid) && ev.OperationRaw == opFree &&
+			ev.Addr == mallocEv.Addr {
+			return
+		}
+	}
+	t.Fatalf("no free event for address %#x (pid=%d)", mallocEv.Addr, pid)
+}
+
+func requireNoEventsFor(t *testing.T, pid int, events []traceMallocEvent) {
+	t.Helper()
+
+	for _, ev := range events {
+		if ev.Proc.Pid == uint32(pid) {
+			t.Fatalf("unexpected event for pid=%d: %+v", pid, ev)
+		}
+	}
 }
